@@ -114,16 +114,10 @@ jobs:
         working-directory: ZWRT
         run: |
           set -euo pipefail
-          for p in \
-            package/kmod-nf-tproxy \
-            package/kmod-nf-socket \
-            package/kmod-nft-tproxy \
-            package/kmod-nft-socket \
-            package/kmod-netlink-diag \
-            package/libs/toolchain ; do
-            echo "===== building $p ====="
-            make -j"$(nproc)" "$p/compile"
-          done
+          echo "===== building kernel module packages (package/kernel/linux) ====="
+          make -j"$(nproc)" package/kernel/linux/compile
+          echo "===== building toolchain library packages (package/libs/toolchain) ====="
+          make -j"$(nproc)" package/libs/toolchain/compile
 
       - name: Collect the needed apks
         run: |
