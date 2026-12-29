@@ -1,0 +1,128 @@
+name: Build SG350H PassWall apks (keep current firmware)
+# 只编译 SG350H 已刷 ZWRT 缺少的 7 个包，不刷机、不动配置：
+#   kmod-nft-tproxy kmod-nft-socket kmod-nf-tproxy kmod-nf-socket kmod-netlink-diag
+#   librt libatomic1
+# 关键点：ZWRT 源码固定在设备当前固件提交 b3bbdd69ff3f9d1de95e8ab4d20d217a054fbe67，
+# 并把 include/kernel-defaults.mk 里的 .vermagic 固定为设备已安装内核的哈希
+# c0eb2283f1940e264b1be53ebc45ec8f，让编出的 kmod 依赖 kernel (=7.3.10~c0eb2283f1940e264b1be53ebc45ec8f-r1)，
+# 才能装到正在运行的内核 7.3.10 上（模块 vermagic 与内核同源同配置，可加载）。
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apks:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Show runner resources
+        run: |
+          nproc
+          free -h
+          df -h /
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/az /usr/share/swift
+          sudo apt-get clean
+          df -h /
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-distutils \
+            python3-setuptools rsync unzip zlib1g-dev file wget curl \
+            ca-certificates subversion libelf-dev swig time
+      - name: Fetch ZWRT at SG350H firmware commit b3bbdd6
+        env:
+          ZWRT_SHA: b3bbdd69ff3f9d1de95e8ab4d20d217a054fbe67
+        run: |
+          curl -fL -o /tmp/zwrt.tar.gz "https://github.com/fxfall/ZWRT/archive/${ZWRT_SHA}.tar.gz"
+          tar xzf /tmp/zwrt.tar.gz
+          mv "ZWRT-${ZWRT_SHA}" ZWRT
+          ls ZWRT | head
+      - name: Pin kernel vermagic to the installed kernel hash
+        working-directory: ZWRT
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "include/kernel-defaults.mk"
+          s = open(p, encoding="utf-8").read()
+          pat = re.compile(r"^.*MKHASH.*md5 > \$\(LINUX_DIR\)/\.vermagic.*$", re.M)
+          s2, n = pat.subn("\techo c0eb2283f1940e264b1be53ebc45ec8f > $(LINUX_DIR)/.vermagic", s)
+          if n != 1:
+              raise SystemExit(f"vermagic patch failed: matches={n}")
+          open(p, "w", encoding="utf-8").write(s2)
+          print("vermagic pinned to c0eb2283f1940e264b1be53ebc45ec8f")
+          PY
+          grep -n 'vermagic' include/kernel-defaults.mk
+      - name: Update and install feeds
+        working-directory: ZWRT
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+      - name: Configure SG350H with the missing packages
+        working-directory: ZWRT
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-netlink-diag=y
+          CONFIG_PACKAGE_librt=y
+          CONFIG_PACKAGE_libatomic=y
+          CONFIG_PACKAGE_coreutils-timeout=y
+          CONFIG_PACKAGE_haproxy=y
+          EOF
+          make defconfig
+          grep -E '^CONFIG_PACKAGE_(kmod-nft-tproxy|kmod-nft-socket|kmod-netlink-diag|librt|libatomic|coreutils-timeout|haproxy)=y$' .config || true
+          for s in kmod-nft-tproxy kmod-nft-socket kmod-netlink-diag coreutils-timeout haproxy; do
+            test "$(grep -c "^CONFIG_PACKAGE_${s}=y$" .config)" -eq 1 || { echo "missing CONFIG_PACKAGE_${s}"; exit 1; }
+          done
+          cp -f .config ../package-build.config
+      - name: Build (full world build; collect only the needed apks)
+        working-directory: ZWRT
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" download
+          make -j"$(nproc)" 2>&1 | tee build.log
+      - name: Collect the needed apks
+        run: |
+          set -eux
+          mkdir -p out/apks
+          find ZWRT/bin -type f -name '*.apk' | sort | while read -r f; do
+            b=$(basename "$f")
+            case "$b" in
+              kmod-nft-tproxy-*|kmod-nft-socket-*|kmod-nf-tproxy-*|kmod-nf-socket-*|kmod-netlink-diag-*|librt-*|libatomic1-*)
+                cp -v "$f" out/apks/ ;;
+            esac
+          done
+          ls -lh out/apks
+          for p in kmod-nft-tproxy kmod-nft-socket kmod-nf-tproxy kmod-nf-socket kmod-netlink-diag librt libatomic1; do
+            test -n "$(ls out/apks/${p}-*.apk 2>/dev/null)" || { echo "MISSING $p"; exit 1; }
+          done
+          find ZWRT/build_dir -name .vermagic -type f -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \; || true
+          find ZWRT/bin -type f -name 'kernel-*.apk' | head -5 || true
+          cp -f ZWRT/build.log out/build.log || true
+          cp -f package-build.config out/ || true
+      - name: Upload apks
+        uses: actions/upload-artifact@v4
+        with:
+          name: sg350h-passwall-apks
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sg350h-passwall-build-log
+          path: |
+            ZWRT/build.log
+            out/build.log
+          if-no-files-found: ignore
+          retention-days: 7
