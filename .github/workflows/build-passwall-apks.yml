@@ -1,31 +1,38 @@
 name: Build SG350H PassWall apks (keep current firmware)
+
 # 只编译 SG350H 已刷 ZWRT 缺少的 7 个包，不刷机、不动配置：
 #   kmod-nft-tproxy kmod-nft-socket kmod-nf-tproxy kmod-nf-socket kmod-netlink-diag
 #   librt libatomic1
-# 关键点：ZWRT 源码固定在设备当前固件提交 b3bbdd69ff3f9d1de95e8ab4d20d217a054fbe67，
+# 关键点：ZWRT 源码固定在设备当前固件提交 b3bbdd6，
 # 并把 include/kernel-defaults.mk 里的 .vermagic 固定为设备已安装内核的哈希
-# c0eb2283f1940e264b1be53ebc45ec8f，让编出的 kmod 依赖 kernel (=7.3.10~c0eb2283f1940e264b1be53ebc45ec8f-r1)，
-# 才能装到正在运行的内核 7.3.10 上（模块 vermagic 与内核同源同配置，可加载）。
+# c0eb2283f1940e264b1be53ebc45ec8f，让编出的 kmod 依赖 kernel (=7.3.10~c0eb2283...-r1)，
+# 才能装到正在运行的内核 7.3.10 上。
+# 本版本只编 tools/toolchain + 内核 + 指定包，不做 world 全量构建（上一版挂在 base-files）。
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   apks:
     runs-on: ubuntu-22.04
     timeout-minutes: 360
+
     steps:
       - name: Show runner resources
         run: |
           nproc
           free -h
           df -h /
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/az /usr/share/swift
           sudo apt-get clean
           df -h /
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -34,6 +41,7 @@ jobs:
             gettext git libncurses-dev libssl-dev python3-distutils \
             python3-setuptools rsync unzip zlib1g-dev file wget curl \
             ca-certificates subversion libelf-dev swig time
+
       - name: Fetch ZWRT at SG350H firmware commit b3bbdd6
         env:
           ZWRT_SHA: b3bbdd69ff3f9d1de95e8ab4d20d217a054fbe67
@@ -42,6 +50,7 @@ jobs:
           tar xzf /tmp/zwrt.tar.gz
           mv "ZWRT-${ZWRT_SHA}" ZWRT
           ls ZWRT | head
+
       - name: Pin kernel vermagic to the installed kernel hash
         working-directory: ZWRT
         run: |
@@ -57,11 +66,13 @@ jobs:
           print("vermagic pinned to c0eb2283f1940e264b1be53ebc45ec8f")
           PY
           grep -n 'vermagic' include/kernel-defaults.mk
+
       - name: Update and install feeds
         working-directory: ZWRT
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
       - name: Configure SG350H with the missing packages
         working-directory: ZWRT
         run: |
@@ -84,16 +95,42 @@ jobs:
             test "$(grep -c "^CONFIG_PACKAGE_${s}=y$" .config)" -eq 1 || { echo "missing CONFIG_PACKAGE_${s}"; exit 1; }
           done
           cp -f .config ../package-build.config
-      - name: Build (full world build; collect only the needed apks)
+
+      - name: Build tools and toolchain
         working-directory: ZWRT
         run: |
           set -o pipefail
           make -j"$(nproc)" download
-          make -j"$(nproc)" 2>&1 | tee build.log
+          make -j"$(nproc)" tools/install
+          make -j"$(nproc)" toolchain/install
+
+      - name: Build kernel
+        working-directory: ZWRT
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" target/linux/compile 2>&1 | tee ../kernel-build.log
+
+      - name: Build the needed packages only
+        working-directory: ZWRT
+        run: |
+          set -euo pipefail
+          for p in \
+            package/kmod-nf-tproxy \
+            package/kmod-nf-socket \
+            package/kmod-nft-tproxy \
+            package/kmod-nft-socket \
+            package/kmod-netlink-diag \
+            package/libs/toolchain ; do
+            echo "===== building $p ====="
+            make -j"$(nproc)" "$p/compile"
+          done
+
       - name: Collect the needed apks
         run: |
           set -eux
           mkdir -p out/apks
+          cp -f kernel-build.log out/ 2>/dev/null || true
+          cp -f package-build.config out/ 2>/dev/null || true
           find ZWRT/bin -type f -name '*.apk' | sort | while read -r f; do
             b=$(basename "$f")
             case "$b" in
@@ -107,8 +144,7 @@ jobs:
           done
           find ZWRT/build_dir -name .vermagic -type f -exec sh -c 'echo "$1: $(cat "$1")"' _ {} \; || true
           find ZWRT/bin -type f -name 'kernel-*.apk' | head -5 || true
-          cp -f ZWRT/build.log out/build.log || true
-          cp -f package-build.config out/ || true
+
       - name: Upload apks
         uses: actions/upload-artifact@v4
         with:
@@ -116,13 +152,14 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 7
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: sg350h-passwall-build-log
           path: |
-            ZWRT/build.log
-            out/build.log
+            kernel-build.log
+            package-build.config
           if-no-files-found: ignore
           retention-days: 7
